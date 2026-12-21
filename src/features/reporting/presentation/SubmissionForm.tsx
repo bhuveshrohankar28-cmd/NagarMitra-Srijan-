@@ -1,0 +1,632 @@
+'use client';
+
+import { submitReportAction, triageReportAction, uploadReportImageAction } from '@/features/reporting/presentation/actions';
+import type { TriageReportPreview } from '@/features/reporting/application/TriageReportPreviewUseCase';
+import { CitizenTriageReceipt } from '@/features/reporting/presentation/CitizenTriageReceipt';
+import { LocationMapPicker } from '@/features/reporting/presentation/LocationMapPicker';
+import { VoiceComplaintInput } from '@/features/reporting/presentation/VoiceComplaintInput';
+import {
+  findVidarbhaLocationSuggestions,
+  resolveReportCoordinates,
+} from '@/features/reporting/domain/vidarbha-coordinates';
+import { AlertTriangle, Camera, CheckCircle2, Construction, Droplets, Lightbulb, Link as LinkIcon, Loader2, LocateFixed, RefreshCw, Send, ShieldCheck, Sparkles, Trash2, Upload, WifiOff, Wrench, X } from 'lucide-react';
+import Image from 'next/image';
+import { useRouter } from 'next/navigation';
+import { useEffect, useState, useTransition } from 'react';
+import { useLanguage } from '@/shared/presentation/i18n/i18nContext';
+
+const CATEGORIES = [
+  { id: 'pothole', label: 'Pothole or road hazard', icon: Construction },
+  { id: 'broken_streetlight', label: 'Broken streetlight', icon: Lightbulb },
+  { id: 'water_leak', label: 'Water leak or drainage', icon: Droplets },
+  { id: 'illegal_dumping', label: 'Illegal waste dumping', icon: Trash2 },
+  { id: 'other', label: 'Another civic issue', icon: Wrench },
+];
+
+const SAMPLE_PRESETS = [
+  {
+    labelKey: 'presetLiveWire',
+    category: 'broken_streetlight',
+    location: 'Ward 12, near bus stand, Rajapeth, Amravati',
+    description: 'Main road pe live electric wire giri hai, logon ko current lagne ka khatra hai.',
+  },
+  {
+    labelKey: 'presetWaste',
+    category: 'illegal_dumping',
+    location: 'Ward 8, Rajapeth, Amravati',
+    description: 'Amravati Rajapeth ward madhe 3 divasapasun kachra uchalla nahi.',
+  },
+  {
+    labelKey: 'presetManhole',
+    category: 'other',
+    location: 'Ward 4, Camp Area, Amravati, near the community clinic',
+    description: 'Main bazaar mein khula manhole hai aur raat ko dikhai nahi deta.',
+  },
+  {
+    labelKey: 'presetPothole',
+    category: 'pothole',
+    location: 'Ward 6, Gadge Nagar, Amravati, near Central School',
+    description: 'A deep pothole on the main road is forcing vehicles into oncoming traffic.',
+  },
+  {
+    labelKey: 'presetRoadMarking',
+    category: 'other',
+    location: 'Ward 3, Rajapeth, Amravati, near the public garden',
+    description: 'Rastyavarchya zebra crossing chya khuna pusan gelya aahet.',
+  },
+] as const;
+
+const OFFLINE_REPORTS_STORAGE_KEY = 'nagarmitra_offline_reports';
+const LEGACY_OFFLINE_REPORTS_STORAGE_KEY = 'civicpulse_offline_reports';
+
+function readOfflineReports(): string | null {
+  const saved = localStorage.getItem(OFFLINE_REPORTS_STORAGE_KEY);
+  const legacySaved = localStorage.getItem(LEGACY_OFFLINE_REPORTS_STORAGE_KEY);
+  if (!saved && legacySaved) {
+    localStorage.setItem(OFFLINE_REPORTS_STORAGE_KEY, legacySaved);
+    localStorage.removeItem(LEGACY_OFFLINE_REPORTS_STORAGE_KEY);
+    return legacySaved;
+  }
+  if (legacySaved !== null) localStorage.removeItem(LEGACY_OFFLINE_REPORTS_STORAGE_KEY);
+  return saved;
+}
+
+export function SubmissionForm() {
+  const router = useRouter();
+  const { t, language } = useLanguage();
+  const [isPending, startTransition] = useTransition();
+  const [description, setDescription] = useState('');
+  const [selectedCategory, setSelectedCategory] = useState('pothole');
+  const [locationText, setLocationText] = useState('');
+  const [locationSuggestionsOpen, setLocationSuggestionsOpen] = useState(false);
+  const [evidenceUrl, setEvidenceUrl] = useState('');
+  const [coords, setCoords] = useState<{ lat?: number; lng?: number }>({});
+  const [isLocationPickerOpen, setIsLocationPickerOpen] = useState(false);
+  const [geoStatus, setGeoStatus] = useState('');
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
+  const [isOffline, setIsOffline] = useState(() => (typeof window !== 'undefined' ? !navigator.onLine : false));
+  const [offlineStatusMsg, setOfflineStatusMsg] = useState<string | null>(null);
+  const [triage, setTriage] = useState<TriageReportPreview | null>(null);
+  const [isTriaging, setIsTriaging] = useState(false);
+  const [triageError, setTriageError] = useState<string | null>(null);
+  const [reportingMode, setReportingMode] = useState<'quick' | 'classic'>('quick');
+  const resolvedCoordinates =
+    coords.lat !== undefined && coords.lng !== undefined
+      ? { latitude: coords.lat, longitude: coords.lng }
+      : resolveReportCoordinates(undefined, undefined, locationText);
+  const locationSuggestions = findVidarbhaLocationSuggestions(locationText);
+
+  // Cloudinary image upload states
+  const [isUploading, setIsUploading] = useState(false);
+  const [uploadError, setUploadError] = useState<string | null>(null);
+  const [imagePreview, setImagePreview] = useState<string | null>(null);
+  const [uploadTab, setUploadTab] = useState<'upload' | 'url'>('upload');
+
+  const processFile = async (file: File) => {
+    if (!file.type.startsWith('image/')) {
+      setUploadError('Please select a valid image file (JPEG, PNG, WEBP, GIF).');
+      return;
+    }
+    setUploadError(null);
+    setIsUploading(true);
+
+    const localPreview = URL.createObjectURL(file);
+    setImagePreview(localPreview);
+
+    if (!navigator.onLine) {
+      const reader = new FileReader();
+      reader.onload = (e) => {
+        const base64 = e.target?.result as string;
+        setEvidenceUrl(base64);
+        setIsUploading(false);
+      };
+      reader.readAsDataURL(file);
+      return;
+    }
+
+    try {
+      const formData = new FormData();
+      formData.append('file', file);
+      const res = await uploadReportImageAction(formData);
+      if (res.success) {
+        setEvidenceUrl(res.url);
+        setImagePreview(res.url);
+      } else {
+        setUploadError(res.error);
+        setImagePreview(null);
+      }
+    } catch {
+      setUploadError('Upload failed. Please try again or use a direct image URL.');
+      setImagePreview(null);
+    } finally {
+      setIsUploading(false);
+    }
+  };
+
+  const handleRemoveImage = () => {
+    setEvidenceUrl('');
+    setImagePreview(null);
+    setUploadError(null);
+  };
+
+  const syncOfflineQueue = async () => {
+    try {
+      const saved = readOfflineReports();
+      if (!saved) return;
+      const queue: Array<Record<string, string>> = JSON.parse(saved);
+      if (!queue.length) return;
+
+      setOfflineStatusMsg(`Syncing ${queue.length} offline report(s) to server…`);
+
+      for (const item of queue) {
+        const formData = new FormData();
+        Object.entries(item).forEach(([k, v]) => formData.set(k, v));
+        const res = await submitReportAction(null, formData);
+        if (res.success) {
+          console.info('Offline report synced successfully:', res.data.trackingCode);
+        }
+      }
+
+      localStorage.removeItem(OFFLINE_REPORTS_STORAGE_KEY);
+      setOfflineStatusMsg('Offline reports successfully synced to server!');
+      setTimeout(() => setOfflineStatusMsg(null), 5000);
+    } catch (e) {
+      console.warn('Offline sync error:', e);
+    }
+  };
+
+  useEffect(() => {
+    const handleOnline = () => {
+      setIsOffline(false);
+      syncOfflineQueue();
+    };
+    const handleOffline = () => setIsOffline(true);
+
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+
+    if (typeof window !== 'undefined' && navigator.onLine) {
+      setTimeout(() => {
+        syncOfflineQueue();
+      }, 0);
+    }
+
+    return () => {
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+    };
+  }, []);
+
+  const handleGeolocate = () => {
+    if (!navigator.geolocation) { setGeoStatus('Your browser cannot share location. Please enter a landmark or address.'); return; }
+    setGeoStatus('Finding your location…');
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        setCoords({ lat: pos.coords.latitude, lng: pos.coords.longitude });
+        setGeoStatus('Location added. You can still edit the address below.');
+        if (!locationText) setLocationText(`GPS coordinates: ${pos.coords.latitude.toFixed(5)}, ${pos.coords.longitude.toFixed(5)}`);
+      },
+      (err) => setGeoStatus(`We could not get your location: ${err.message}`)
+    );
+  };
+
+  const applySamplePreset = (preset: (typeof SAMPLE_PRESETS)[number]) => {
+    setDescription(preset.description);
+    setLocationText(preset.location);
+    const mappedCoordinates = resolveReportCoordinates(undefined, undefined, preset.location);
+    setCoords(mappedCoordinates ? { lat: mappedCoordinates.latitude, lng: mappedCoordinates.longitude } : {});
+    setSelectedCategory(preset.category);
+    setTriage(null);
+    setTriageError(null);
+  };
+
+  const handleTriage = async () => {
+    setTriageError(null);
+    setTriage(null);
+    if (!navigator.onLine) {
+      setTriageError('Connect to the internet to run AI triage. You can still save the report offline.');
+      return;
+    }
+
+    setIsTriaging(true);
+    try {
+      const result = await triageReportAction({
+        description,
+        locationText,
+        citizenCategory: selectedCategory,
+      });
+      if (!result.success) {
+        setTriageError(result.error);
+        return;
+      }
+      setTriage(result.data);
+    } catch {
+      setTriageError('Triage could not be completed. Please try again or submit the report for deterministic review.');
+    } finally {
+      setIsTriaging(false);
+    }
+  };
+
+  const handleSubmit = (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    setErrorMsg(null); setFieldErrors({});
+    const formData = new FormData(event.currentTarget);
+    formData.set('citizenCategory', selectedCategory);
+    formData.set('evidenceUrl', evidenceUrl);
+    if (coords.lat !== undefined) formData.set('latitude', coords.lat.toString());
+    if (coords.lng !== undefined) formData.set('longitude', coords.lng.toString());
+
+    if (!navigator.onLine) {
+      const formObject: Record<string, string> = {};
+      formData.forEach((val, key) => { formObject[key] = val.toString(); });
+
+      const existing = readOfflineReports();
+      const queue = existing ? JSON.parse(existing) : [];
+      queue.push(formObject);
+      localStorage.setItem(OFFLINE_REPORTS_STORAGE_KEY, JSON.stringify(queue));
+
+      setOfflineStatusMsg('Network offline. Report saved locally in PWA queue. It will auto-submit when connection is restored.');
+      return;
+    }
+
+    startTransition(async () => {
+      const res = await submitReportAction(null, formData);
+      if (!res.success) { setErrorMsg(res.error); if (res.fieldErrors) setFieldErrors(res.fieldErrors); }
+      else router.push(`/report/success/${res.data.trackingCode}`);
+    });
+  };
+
+  return (
+    <form onSubmit={handleSubmit} className="public-panel flex max-w-3xl flex-col gap-7 rounded-3xl border border-slate-200 p-5 text-slate-900 sm:p-8">
+      {isOffline && (
+        <div className="flex items-center gap-3 rounded-2xl border border-amber-300 bg-amber-50 p-4 text-xs font-bold text-amber-900 shadow-sm">
+          <WifiOff className="size-5 shrink-0 text-amber-700" />
+          <span>You are currently offline. Reports will be saved locally and auto-synced when connection returns.</span>
+        </div>
+      )}
+
+      {offlineStatusMsg && (
+        <div className="flex items-center gap-3 rounded-2xl border border-teal-300 bg-teal-50 p-4 text-xs font-bold text-teal-900 shadow-sm">
+          <RefreshCw className="size-5 shrink-0 text-teal-700 animate-spin" />
+          <span>{offlineStatusMsg}</span>
+        </div>
+      )}
+      <header className="border-b border-slate-200 pb-6">
+        <p className="text-xs font-bold uppercase tracking-[0.18em] text-teal-700">{t('reportAnIssue')}</p>
+        <h1 className="mt-2 text-3xl font-extrabold tracking-tight text-slate-950">{t('newReportTitle')}</h1>
+        <p className="mt-2 max-w-2xl text-sm leading-6 text-slate-600">{t('reportIntro')}</p>
+      </header>
+
+      <div className="grid gap-2 rounded-2xl bg-slate-100 p-1.5 sm:grid-cols-2" role="group" aria-label={t('reportingMode')}>
+        <button
+          type="button"
+          onClick={() => setReportingMode('quick')}
+          aria-pressed={reportingMode === 'quick'}
+          className={`rounded-xl px-4 py-3 text-left text-sm font-bold transition ${
+            reportingMode === 'quick' ? 'bg-white text-teal-900 shadow-sm' : 'text-slate-600 hover:bg-white/70'
+          }`}
+        >
+          <span className="block">{t('quickReportMode')}</span>
+          <span className="mt-1 block text-xs font-medium opacity-75">{t('quickReportModeDescription')}</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => setReportingMode('classic')}
+          aria-pressed={reportingMode === 'classic'}
+          className={`rounded-xl px-4 py-3 text-left text-sm font-bold transition ${
+            reportingMode === 'classic' ? 'bg-white text-teal-900 shadow-sm' : 'text-slate-600 hover:bg-white/70'
+          }`}
+        >
+          <span className="block">{t('classicFormMode')}</span>
+          <span className="mt-1 block text-xs font-medium opacity-75">{t('classicFormModeDescription')}</span>
+        </button>
+      </div>
+
+      <VoiceComplaintInput
+        language={language}
+        onTranscription={(text) => {
+          setDescription((current) => [current.trim(), text.trim()].filter(Boolean).join(' '));
+          setTriage(null);
+          setTriageError(null);
+        }}
+      />
+
+      {errorMsg && <div role="alert" className="flex items-start gap-3 rounded-2xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-800"><AlertTriangle className="mt-0.5 size-5 shrink-0" /><p>{errorMsg}</p></div>}
+
+      {reportingMode === 'classic' && <fieldset>
+        <legend className="text-sm font-bold text-slate-800">{t('selectCategory')}</legend>
+        <p className="mt-1 text-xs text-slate-500">{t('pickClosestCategory')}</p>
+        <div className="mt-4 grid gap-2 sm:grid-cols-2">
+          {CATEGORIES.map((cat) => {
+            const Icon = cat.icon;
+            const active = selectedCategory === cat.id;
+            const localizedLabel = cat.id === 'pothole' ? t('catPothole') :
+                                   cat.id === 'broken_streetlight' ? t('catBrokenStreetlight') :
+                                   cat.id === 'water_leak' ? t('catWaterLeak') :
+                                   cat.id === 'illegal_dumping' ? t('catIllegalDumping') :
+                                   t('catOther');
+            return (
+              <button
+                key={cat.id}
+                type="button"
+                onClick={() => { setSelectedCategory(cat.id); setTriage(null); }}
+                className={`flex items-center gap-3 rounded-xl border p-3 text-left text-sm font-semibold transition ${active ? 'border-teal-600 bg-teal-50 text-teal-900 ring-2 ring-teal-600/15' : 'border-slate-200 bg-white text-slate-700 hover:border-teal-300 hover:bg-teal-50/50'}`}
+              >
+                <Icon className="size-4 shrink-0 text-teal-700" />
+                {localizedLabel}
+              </button>
+            );
+          })}
+        </div>
+      </fieldset>}
+
+      {reportingMode === 'classic' && <section aria-label="Sample grievances">
+        <h2 className="text-sm font-bold text-slate-800">{t('trySampleGrievance')}</h2>
+        <p className="mt-1 text-xs text-slate-500">{t('sampleGrievanceHelp')}</p>
+        <div className="mt-3 flex flex-wrap gap-2">
+          {SAMPLE_PRESETS.map((preset) => (
+            <button
+              key={preset.labelKey}
+              type="button"
+              onClick={() => applySamplePreset(preset)}
+              className="rounded-full border border-slate-300 bg-white px-3 py-2 text-left text-xs font-semibold text-slate-700 transition hover:border-teal-400 hover:bg-teal-50"
+            >
+              {t(preset.labelKey)}
+            </button>
+          ))}
+        </div>
+      </section>}
+
+      <div>
+        <div className="flex items-baseline justify-between gap-4"><label htmlFor="description" className="text-sm font-bold text-slate-800">{t('issueDescription')} <span className="text-rose-600">*</span></label><span className={`text-xs ${description.length < 10 ? 'text-amber-700' : 'text-slate-500'}`}>{description.length} / 2000 · minimum 10</span></div>
+        <textarea id="description" name="description" rows={5} value={description} onChange={(event) => { setDescription(event.target.value); setTriage(null); }} aria-invalid={Boolean(fieldErrors.description)} placeholder={t('issueDescriptionExample')} className="mt-2 w-full rounded-xl border border-slate-300 bg-white p-3.5 text-sm leading-6 text-slate-900 outline-none transition placeholder:text-slate-400 focus:border-teal-600 focus:ring-4 focus:ring-teal-600/10" />
+        {fieldErrors.description && <p className="mt-2 text-xs font-medium text-rose-700">{fieldErrors.description}</p>}
+      </div>
+
+      <div>
+        <label htmlFor="locationText" className="text-sm font-bold text-slate-800">{t('locationDetails')} <span className="text-rose-600">*</span></label>
+        <p className="mt-1 text-xs text-slate-500">{t('locationHint')}</p>
+        <div className="mt-2 grid gap-2 sm:grid-cols-[1fr_auto]">
+          <div
+            className="relative min-w-0"
+            onBlur={(event) => {
+              const nextTarget = event.relatedTarget;
+              if (!(nextTarget instanceof Node) || !event.currentTarget.contains(nextTarget)) {
+                setLocationSuggestionsOpen(false);
+              }
+            }}
+          >
+            <input
+              type="text"
+              id="locationText"
+              name="locationText"
+              value={locationText}
+              onFocus={() => setLocationSuggestionsOpen(true)}
+              onChange={(event) => {
+                const nextLocation = event.target.value;
+                setLocationText(nextLocation);
+                const mapped = resolveReportCoordinates(undefined, undefined, nextLocation);
+                setCoords(mapped ? { lat: mapped.latitude, lng: mapped.longitude } : {});
+                setTriage(null);
+                setLocationSuggestionsOpen(true);
+              }}
+              onKeyDown={(event) => {
+                if (event.key === 'Escape') setLocationSuggestionsOpen(false);
+              }}
+              role="combobox"
+              aria-autocomplete="list"
+              aria-controls="vidarbha-location-suggestions"
+              aria-expanded={locationSuggestionsOpen}
+              aria-invalid={Boolean(fieldErrors.locationText)}
+              placeholder="e.g. Rajapeth Road, Amravati"
+              className="min-w-0 w-full rounded-xl border border-slate-300 bg-white px-3.5 py-3 text-sm text-slate-900 outline-none transition placeholder:text-slate-400 focus:border-teal-600 focus:ring-4 focus:ring-teal-600/10"
+            />
+            {locationSuggestionsOpen && (
+              <ul
+                id="vidarbha-location-suggestions"
+                role="listbox"
+                aria-label={t('locationSuggestions')}
+                className="absolute inset-x-0 top-full z-30 mt-1 max-h-64 overflow-y-auto rounded-xl border border-slate-200 bg-white p-1 shadow-xl"
+              >
+                {locationSuggestions.map((suggestion) => (
+                  <li key={suggestion.label} role="presentation">
+                    <button
+                      type="button"
+                      role="option"
+                      aria-selected={locationText === suggestion.label}
+                      onClick={() => {
+                        setLocationText(suggestion.label);
+                        setCoords({ lat: suggestion.latitude, lng: suggestion.longitude });
+                        setLocationSuggestionsOpen(false);
+                        setTriage(null);
+                      }}
+                      className="w-full rounded-lg px-3 py-2.5 text-left text-xs font-semibold text-slate-700 transition hover:bg-teal-50 hover:text-teal-900 focus:bg-teal-50 focus:text-teal-900"
+                    >
+                      {suggestion.label}
+                    </button>
+                  </li>
+                ))}
+                {locationSuggestions.length === 0 && (
+                  <li className="px-3 py-2.5 text-xs text-slate-500">
+                    {t('noLocationSuggestions')}
+                  </li>
+                )}
+              </ul>
+            )}
+          </div>
+          <button type="button" onClick={handleGeolocate} className="inline-flex items-center justify-center gap-2 rounded-xl border border-teal-200 bg-teal-50 px-4 py-3 text-xs font-bold text-teal-800 transition hover:bg-teal-100">
+            <LocateFixed className="size-4" /> {t('useMyLocation')}
+          </button>
+        </div>
+        <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
+          <button
+            type="button"
+            onClick={() => setIsLocationPickerOpen((open) => !open)}
+            className="text-xs font-bold text-teal-800 underline underline-offset-2"
+            aria-expanded={isLocationPickerOpen}
+          >
+            {isLocationPickerOpen ? t('closeMapPinSelector') : t('chooseExactLocation')}
+          </button>
+          {resolvedCoordinates && (
+            <span role="status" className="text-xs text-slate-600">
+              {t('locationMapPin')}: {resolvedCoordinates.latitude.toFixed(5)}, {resolvedCoordinates.longitude.toFixed(5)}
+            </span>
+          )}
+        </div>
+        {isLocationPickerOpen && (
+          <div className="mt-3">
+            <LocationMapPicker
+              coordinates={resolvedCoordinates ?? undefined}
+              onSelect={(selected) => {
+                setCoords({ lat: selected.latitude, lng: selected.longitude });
+                setGeoStatus(t('mapPinSelected'));
+              }}
+            />
+          </div>
+        )}
+        {geoStatus && <p className="mt-2 text-xs font-medium text-teal-800">{geoStatus}</p>}
+        {fieldErrors.locationText && <p className="mt-2 text-xs font-medium text-rose-700">{fieldErrors.locationText}</p>}
+      </div>
+
+      <div>
+        <div className="flex items-center justify-between">
+          <label className="text-sm font-bold text-slate-800 flex items-center gap-2">
+            <Camera className="size-4 text-teal-700" /> Photo Evidence (Cloudinary Upload)
+          </label>
+          <div className="flex rounded-lg bg-slate-100 p-1 text-xs font-semibold">
+            <button
+              type="button"
+              onClick={() => setUploadTab('upload')}
+              className={`flex items-center gap-1.5 rounded-md px-2.5 py-1 transition ${
+                uploadTab === 'upload' ? 'bg-white text-teal-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <Upload className="size-3.5" /> Upload File
+            </button>
+            <button
+              type="button"
+              onClick={() => setUploadTab('url')}
+              className={`flex items-center gap-1.5 rounded-md px-2.5 py-1 transition ${
+                uploadTab === 'url' ? 'bg-white text-teal-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <LinkIcon className="size-3.5" /> Image URL
+            </button>
+          </div>
+        </div>
+        <p className="mt-1 text-xs text-slate-500">
+          Upload a photo of the damaged area for AI multimodal vision analysis.
+        </p>
+
+        {uploadTab === 'upload' ? (
+          <div className="mt-3">
+            {imagePreview ? (
+              <div className="relative flex items-center gap-4 rounded-2xl border border-teal-200 bg-teal-50/50 p-3">
+                <Image
+                  src={imagePreview}
+                  alt="Evidence preview"
+                  width={80}
+                  height={80}
+                  unoptimized
+                  className="size-20 rounded-xl object-cover border border-slate-200 shadow-sm"
+                />
+                <div className="flex-1 min-w-0">
+                  <div className="flex items-center gap-2 text-xs font-bold text-teal-900">
+                    {isUploading ? (
+                      <>
+                        <Loader2 className="size-4 animate-spin text-teal-600" />
+                        <span>Uploading to Cloudinary...</span>
+                      </>
+                    ) : (
+                      <>
+                        <CheckCircle2 className="size-4 text-teal-600" />
+                        <span>Photo uploaded to Cloudinary!</span>
+                      </>
+                    )}
+                  </div>
+                  <p className="mt-1 truncate text-xs text-slate-500">
+                    {evidenceUrl.startsWith('data:') ? 'Stored locally for offline sync' : evidenceUrl || 'Preparing upload...'}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleRemoveImage}
+                  className="rounded-xl border border-rose-200 bg-white p-2 text-rose-600 hover:bg-rose-50 transition"
+                  title="Remove photo"
+                >
+                  <X className="size-4" />
+                </button>
+              </div>
+            ) : (
+              <label
+                className={`flex flex-col items-center justify-center gap-2 rounded-2xl border-2 border-dashed p-6 text-center cursor-pointer transition ${
+                  isUploading
+                    ? 'border-teal-400 bg-teal-50/50'
+                    : 'border-slate-300 bg-slate-50/50 hover:border-teal-500 hover:bg-teal-50/30'
+                }`}
+              >
+                <input
+                  type="file"
+                  accept="image/*"
+                  onChange={(e) => {
+                    if (e.target.files?.[0]) processFile(e.target.files[0]);
+                  }}
+                  className="hidden"
+                  disabled={isUploading}
+                />
+                <div className="flex size-12 items-center justify-center rounded-2xl bg-teal-100 text-teal-700">
+                  {isUploading ? <Loader2 className="size-6 animate-spin" /> : <Upload className="size-6" />}
+                </div>
+                <div>
+                  <p className="text-sm font-bold text-slate-800">
+                    {isUploading ? 'Uploading photo...' : 'Click to select or drag & drop photo'}
+                  </p>
+                  <p className="mt-0.5 text-xs text-slate-500">JPG, PNG, WEBP supported (Up to 10MB)</p>
+                </div>
+              </label>
+            )}
+            {uploadError && <p className="mt-2 text-xs font-medium text-rose-700">{uploadError}</p>}
+          </div>
+        ) : (
+          <div className="mt-3">
+            <input
+              type="url"
+              id="evidenceUrl"
+              name="evidenceUrl"
+              value={evidenceUrl}
+              onChange={(e) => {
+                setEvidenceUrl(e.target.value);
+                setImagePreview(e.target.value || null);
+              }}
+              placeholder="https://example.com/images/pothole.jpg"
+              className="w-full rounded-xl border border-slate-300 bg-white px-3.5 py-3 text-sm text-slate-900 outline-none transition placeholder:text-slate-400 focus:border-teal-600 focus:ring-4 focus:ring-teal-600/10"
+            />
+          </div>
+        )}
+      </div>
+
+      <div className="flex flex-col gap-3">
+        <button
+          type="button"
+          onClick={handleTriage}
+          disabled={isTriaging || isPending || description.trim().length < 10}
+          className="inline-flex w-full items-center justify-center gap-2 rounded-xl border border-teal-700 bg-white px-5 py-3.5 text-sm font-bold text-teal-900 transition hover:bg-teal-50 disabled:cursor-not-allowed disabled:opacity-60"
+        >
+          {isTriaging ? <><Loader2 className="size-4 animate-spin" /> {t('analyzingGrievance')}</> : <><Sparkles className="size-4" /> {t('triageGrievance')}</>}
+        </button>
+        {triageError && <p role="alert" className="text-sm font-medium text-rose-700">{triageError}</p>}
+        {triage && <CitizenTriageReceipt triage={triage} />}
+      </div>
+
+      <section className="rounded-2xl border border-teal-100 bg-teal-50/65 p-4">
+        <div className="flex gap-3"><ShieldCheck className="mt-0.5 size-5 shrink-0 text-teal-700" /><div><h2 className="text-sm font-bold text-teal-950">Contact details are optional and private</h2><p className="mt-1 text-xs leading-5 text-teal-900/75">Share them only if you&apos;d like an official to follow up. They never appear on the public tracking page.</p></div></div>
+        <div className="mt-4 grid gap-3 sm:grid-cols-2"><input type="text" name="contactName" placeholder="Your name (optional)" className="rounded-xl border border-teal-200 bg-white px-3 py-2.5 text-sm text-slate-900 outline-none placeholder:text-slate-400 focus:border-teal-600" /><input type="email" name="contactEmail" placeholder="Email address (optional)" className="rounded-xl border border-teal-200 bg-white px-3 py-2.5 text-sm text-slate-900 outline-none placeholder:text-slate-400 focus:border-teal-600" /></div>
+        <label className="mt-3 flex items-start gap-2 text-xs font-medium text-teal-950"><input type="checkbox" id="consentToContact" name="consentToContact" defaultChecked className="mt-0.5 size-4 rounded border-teal-300 text-teal-700 focus:ring-teal-600" />Officials may contact me about this report.</label>
+      </section>
+
+      <button type="submit" disabled={isPending || isUploading} className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-teal-700 px-5 py-4 text-sm font-bold text-white shadow-lg shadow-teal-900/15 transition hover:bg-teal-800 disabled:cursor-not-allowed disabled:opacity-60">{isPending ? 'Creating your report and checking the details…' : <><Send className="size-4" /> {t('submitBtn')}</>}</button>
+    </form>
+  );
+}
+

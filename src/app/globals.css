@@ -1,0 +1,143 @@
+@import "tailwindcss";
+
+:root {
+  --background: #f7f9f8;
+  --foreground: #172033;
+}
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --font-sans: "Segoe UI", Arial, sans-serif;
+  --font-mono: "SFMono-Regular", Consolas, monospace;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --background: #0a0a0a;
+    --foreground: #ededed;
+  }
+}
+
+body {
+  background: var(--background);
+  color: var(--foreground);
+  font-family: "Segoe UI", Arial, Helvetica, sans-serif;
+}
+
+::selection {
+  background: #99f6e4;
+  color: #134e4a;
+}
+
+.public-page {
+  background:
+    radial-gradient(circle at 88% 0%, rgba(204, 251, 241, 0.72), transparent 25rem),
+    radial-gradient(circle at 0% 35%, rgba(224, 242, 254, 0.56), transparent 26rem),
+    #f7f9f8;
+}
+
+.public-panel {
+  background: rgba(255, 255, 255, 0.9);
+  box-shadow: 0 20px 60px rgba(15, 23, 42, 0.08);
+}
+
+.admin-card {
+  background: rgba(255, 255, 255, 0.95);
+  backdrop-filter: blur(12px);
+  border: 1px solid rgba(226, 232, 240, 0.9);
+  box-shadow: 0 10px 30px -10px rgba(15, 23, 42, 0.06);
+  transition: all 0.2s ease-in-out;
+}
+
+.admin-card:hover {
+  border-color: rgba(203, 213, 225, 1);
+  box-shadow: 0 15px 35px -10px rgba(15, 23, 42, 0.1);
+}
+
+.admin-glow-critical {
+  box-shadow: 0 4px 20px -2px rgba(244, 63, 94, 0.12);
+}
+
+.admin-glow-amber {
+  box-shadow: 0 4px 20px -2px rgba(245, 158, 11, 0.12);
+}
+
+.admin-glow-emerald {
+  box-shadow: 0 4px 20px -2px rgba(16, 185, 129, 0.12);
+}
+
+.admin-glow-blue {
+  box-shadow: 0 4px 20px -2px rgba(59, 130, 246, 0.12);
+}
+
+/* Mobile responsiveness safeguards */
+html, body {
+  overflow-x: hidden;
+  max-width: 100vw;
+  -webkit-overflow-scrolling: touch;
+}
+
+img, video, iframe, svg {
+  max-width: 100%;
+  height: auto;
+}
+
+/* Custom smooth scrollbar for table containers on mobile */
+.overflow-x-auto {
+  -webkit-overflow-scrolling: touch;
+}
+
+.incident-marker-shell {
+  border: 0;
+  background: transparent;
+}
+
+.incident-marker {
+  display: grid;
+  width: 38px;
+  height: 38px;
+  place-items: center;
+  border: 3px solid white;
+  border-radius: 9999px;
+  box-shadow: 0 3px 12px rgba(15, 23, 42, 0.35);
+  color: white;
+  font-size: 10px;
+  font-weight: 800;
+}
+
+.incident-marker--p1 {
+  background: #e11d48;
+}
+
+.incident-marker--p2 {
+  background: #d97706;
+}
+
+.incident-marker--p3 {
+  background: #0284c7;
+}
+
+.incident-marker--selected {
+  outline: 3px solid #0f766e;
+  outline-offset: 2px;
+}
+
+@media print {
+  body * {
+    visibility: hidden;
+  }
+
+  #citizen-triage-receipt,
+  #citizen-triage-receipt * {
+    visibility: visible;
+  }
+
+  #citizen-triage-receipt {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+  }
+}
+
+
