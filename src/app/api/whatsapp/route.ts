@@ -3,6 +3,7 @@ import { generateWhatsAppTrackingCode } from '@/features/reporting/domain/genera
 import { resolveReportCoordinates } from '@/features/reporting/domain/vidarbha-coordinates';
 import { uploadImageToCloudinary } from '@/features/reporting/infrastructure/cloudinary.service';
 import { createAdminClient } from '@/shared/infrastructure/supabase/admin';
+import crypto from 'node:crypto';
 import type { NextRequest } from 'next/server';
 import twilio from 'twilio';
 
@@ -21,7 +22,42 @@ const MIN_DESCRIPTION_LENGTH = 10;
 const MAX_PHONE_LENGTH = 20;
 const MAX_TRACKING_CODE_RETRIES = 3;
 const LOCATION_ATTACH_WINDOW_MS = 15 * 60 * 1000;
-const TWILIO_MEDIA_FETCH_TIMEOUT_MS = 5000;
+const MEDIA_FETCH_TIMEOUT_MS = 6000;
+const DEFAULT_GRAPH_API_VERSION = 'v21.0';
+
+const PROMPT_MESSAGE =
+  'Please describe the civic issue you would like to report. You can also attach a photo or share a location pin so our team can respond faster.';
+const ERROR_MESSAGE =
+  'Sorry, we could not log your complaint right now due to a temporary issue. Please try again in a few minutes.';
+
+interface Coordinates {
+  latitude: number;
+  longitude: number;
+}
+
+interface MetaWebhookPayload {
+  entry?: Array<{
+    changes?: Array<{
+      value?: {
+        messages?: MetaIncomingMessage[];
+      };
+    }>;
+  }>;
+}
+
+interface MetaIncomingMessage {
+  id?: string;
+  from?: string;
+  type?: string;
+  text?: { body?: string };
+  image?: { id?: string; mime_type?: string; caption?: string };
+  location?: {
+    latitude?: number;
+    longitude?: number;
+    name?: string;
+    address?: string;
+  };
+}
 
 function twimlResponse(message: string, status = 200): Response {
   const response = new twilio.twiml.MessagingResponse();
@@ -34,6 +70,13 @@ function twimlResponse(message: string, status = 200): Response {
       'Cache-Control': 'no-store',
     },
   });
+}
+
+function safeEqual(a: string, b: string): boolean {
+  const bufA = Buffer.from(a);
+  const bufB = Buffer.from(b);
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
 }
 
 function getAppBaseUrl(): string | null {
@@ -49,6 +92,11 @@ function getAppBaseUrl(): string | null {
   } catch {
     return null;
   }
+}
+
+function getMetaGraphApiVersion(): string {
+  const raw = process.env.WHATSAPP_GRAPH_API_VERSION?.trim();
+  return raw && /^v\d+\.\d+$/.test(raw) ? raw : DEFAULT_GRAPH_API_VERSION;
 }
 
 function buildWebhookValidationUrls(request: NextRequest): string[] {
@@ -83,10 +131,19 @@ function buildWebhookValidationUrls(request: NextRequest): string[] {
 }
 
 function parsePinCoordinates(
-  rawLatitude?: string,
-  rawLongitude?: string
-): { latitude: number; longitude: number } | null {
-  if (!rawLatitude || !rawLongitude) return null;
+  rawLatitude?: string | number | null,
+  rawLongitude?: string | number | null
+): Coordinates | null {
+  if (
+    rawLatitude === undefined ||
+    rawLatitude === null ||
+    rawLatitude === '' ||
+    rawLongitude === undefined ||
+    rawLongitude === null ||
+    rawLongitude === ''
+  ) {
+    return null;
+  }
 
   const latitude = Number(rawLatitude);
   const longitude = Number(rawLongitude);
@@ -126,68 +183,36 @@ function isTwilioMediaUrl(value: string): boolean {
   }
 }
 
+function isAllowedMetaMediaUrl(value: string): boolean {
+  try {
+    const parsed = new URL(value);
+    if (parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase();
+    return (
+      host.endsWith('.fbsbx.com') ||
+      host.endsWith('.facebook.com') ||
+      host.endsWith('.fbcdn.net') ||
+      host.endsWith('.whatsapp.net')
+    );
+  } catch {
+    return false;
+  }
+}
+
+function hasCloudinaryConfig(): boolean {
+  return Boolean(
+    process.env.CLOUDINARY_CLOUD_NAME &&
+      process.env.CLOUDINARY_API_KEY &&
+      process.env.CLOUDINARY_API_SECRET
+  );
+}
+
 function mimeTypeToExtension(mimeType: string): string {
   const lower = mimeType.toLowerCase();
   if (lower.includes('png')) return 'png';
   if (lower.includes('webp')) return 'webp';
   if (lower.includes('gif')) return 'gif';
   return 'jpg';
-}
-
-async function persistWhatsAppMediaUrl(
-  mediaUrl: string,
-  mimeType: string,
-  trackingCode: string
-): Promise<string> {
-  const canUploadToCloudinary = Boolean(
-    process.env.CLOUDINARY_CLOUD_NAME &&
-      process.env.CLOUDINARY_API_KEY &&
-      process.env.CLOUDINARY_API_SECRET
-  );
-  const accountSid = process.env.TWILIO_ACCOUNT_SID?.trim();
-  const authToken = process.env.TWILIO_AUTH_TOKEN?.trim();
-
-  // Twilio media URLs require Basic Auth and cannot be loaded directly in a browser <img> tag.
-  // Download server-side and mirror to Cloudinary so the dashboard gets a public CDN URL.
-  if (
-    !canUploadToCloudinary ||
-    !accountSid ||
-    !authToken ||
-    !isTwilioMediaUrl(mediaUrl) ||
-    (mimeType && !mimeType.toLowerCase().startsWith('image/'))
-  ) {
-    return mediaUrl;
-  }
-
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), TWILIO_MEDIA_FETCH_TIMEOUT_MS);
-
-  try {
-    const basicAuth = Buffer.from(`${accountSid}:${authToken}`).toString('base64');
-    const response = await fetch(mediaUrl, {
-      headers: { Authorization: `Basic ${basicAuth}` },
-      redirect: 'follow',
-      signal: controller.signal,
-    });
-
-    if (!response.ok) {
-      console.warn(`Twilio media download failed [${response.status}] for ${trackingCode}`);
-      return mediaUrl;
-    }
-
-    const buffer = Buffer.from(await response.arrayBuffer());
-    const extension = mimeTypeToExtension(response.headers.get('content-type') || mimeType);
-    const uploaded = await uploadImageToCloudinary(
-      buffer,
-      `${trackingCode.toLowerCase()}.${extension}`
-    );
-    return uploaded.url;
-  } catch (error) {
-    console.warn('WhatsApp media Cloudinary mirror warning:', error);
-    return mediaUrl;
-  } finally {
-    clearTimeout(timer);
-  }
 }
 
 function normalizeDescription(body: string, mediaContentType: string): string {
@@ -209,14 +234,479 @@ function normalizePhoneNumber(from: string): string | null {
   return stripped.slice(0, MAX_PHONE_LENGTH);
 }
 
-export async function POST(request: NextRequest) {
-  let rawBody: string;
+function normalizeMetaPhoneNumber(waId: string): string | null {
+  const trimmed = waId.trim();
+  if (!trimmed) return null;
+  const withPlus = trimmed.startsWith('+') ? trimmed : `+${trimmed}`;
+  return withPlus.slice(0, MAX_PHONE_LENGTH);
+}
+
+function formatLocationPinText(coords: Coordinates, label?: string): string {
+  const coordText = `${coords.latitude.toFixed(5)}, ${coords.longitude.toFixed(5)}`;
+  if (label && label.trim()) {
+    return `${label.trim()} (${coordText})`.slice(0, 500);
+  }
+  return `Shared via WhatsApp pin (${coordText})`;
+}
+
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs = MEDIA_FETCH_TIMEOUT_MS
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    rawBody = await request.text();
-  } catch {
-    return new Response('Invalid request body.', { status: 400 });
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function mirrorTwilioMediaToCloudinary(
+  mediaUrl: string,
+  mimeType: string,
+  trackingCode: string
+): Promise<string> {
+  const accountSid = process.env.TWILIO_ACCOUNT_SID?.trim();
+  const authToken = process.env.TWILIO_AUTH_TOKEN?.trim();
+
+  if (
+    !hasCloudinaryConfig() ||
+    !accountSid ||
+    !authToken ||
+    !isTwilioMediaUrl(mediaUrl) ||
+    (mimeType && !mimeType.toLowerCase().startsWith('image/'))
+  ) {
+    return mediaUrl;
   }
 
+  try {
+    const basicAuth = Buffer.from(`${accountSid}:${authToken}`).toString('base64');
+    const response = await fetchWithTimeout(mediaUrl, {
+      headers: { Authorization: `Basic ${basicAuth}` },
+      redirect: 'follow',
+    });
+
+    if (!response.ok) {
+      console.warn(`Twilio media download failed [${response.status}] for ${trackingCode}`);
+      return mediaUrl;
+    }
+
+    const buffer = Buffer.from(await response.arrayBuffer());
+    const extension = mimeTypeToExtension(response.headers.get('content-type') || mimeType);
+    const uploaded = await uploadImageToCloudinary(
+      buffer,
+      `${trackingCode.toLowerCase()}.${extension}`
+    );
+    return uploaded.url;
+  } catch (error) {
+    console.warn('WhatsApp Twilio media Cloudinary mirror warning:', error);
+    return mediaUrl;
+  }
+}
+
+async function mirrorMetaMediaToCloudinary(
+  mediaId: string,
+  mimeType: string
+): Promise<string | null> {
+  const accessToken = process.env.WHATSAPP_ACCESS_TOKEN?.trim();
+  if (!accessToken || !hasCloudinaryConfig()) {
+    console.warn('Meta media skipped: missing WHATSAPP_ACCESS_TOKEN or Cloudinary credentials.');
+    return null;
+  }
+
+  try {
+    const apiVersion = getMetaGraphApiVersion();
+    const metaRes = await fetchWithTimeout(
+      `https://graph.facebook.com/${apiVersion}/${encodeURIComponent(mediaId)}`,
+      {
+        headers: { Authorization: `Bearer ${accessToken}` },
+      }
+    );
+
+    if (!metaRes.ok) {
+      console.warn(`Meta media metadata fetch failed [${metaRes.status}] for ${mediaId}`);
+      return null;
+    }
+
+    const metaData = (await metaRes.json()) as { url?: string; mime_type?: string };
+    if (!metaData.url || !isAllowedMetaMediaUrl(metaData.url)) {
+      console.warn('Meta media metadata returned missing or disallowed URL.');
+      return null;
+    }
+
+    const fileRes = await fetchWithTimeout(metaData.url, {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    });
+
+    if (!fileRes.ok) {
+      console.warn(`Meta media binary download failed [${fileRes.status}] for ${mediaId}`);
+      return null;
+    }
+
+    const buffer = Buffer.from(await fileRes.arrayBuffer());
+    const extension = mimeTypeToExtension(
+      fileRes.headers.get('content-type') || metaData.mime_type || mimeType
+    );
+    const uploaded = await uploadImageToCloudinary(buffer, `wa-${mediaId}.${extension}`);
+    return uploaded.url;
+  } catch (error) {
+    console.warn('WhatsApp Meta media Cloudinary mirror warning:', error);
+    return null;
+  }
+}
+
+async function sendMetaTextMessage(to: string, text: string): Promise<void> {
+  const accessToken = process.env.WHATSAPP_ACCESS_TOKEN?.trim();
+  const phoneNumberId = process.env.WHATSAPP_PHONE_NUMBER_ID?.trim();
+
+  if (!accessToken || !phoneNumberId) {
+    console.warn('Cannot send Meta WhatsApp reply: missing WHATSAPP_ACCESS_TOKEN or WHATSAPP_PHONE_NUMBER_ID.');
+    return;
+  }
+
+  try {
+    const apiVersion = getMetaGraphApiVersion();
+    const response = await fetchWithTimeout(
+      `https://graph.facebook.com/${apiVersion}/${encodeURIComponent(phoneNumberId)}/messages`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          messaging_product: 'whatsapp',
+          recipient_type: 'individual',
+          to,
+          type: 'text',
+          text: {
+            preview_url: true,
+            body: text,
+          },
+        }),
+      }
+    );
+
+    if (!response.ok) {
+      console.error(`Meta WhatsApp send failed [${response.status}]:`, await response.text());
+    }
+  } catch (error) {
+    console.error('Meta WhatsApp send error:', error);
+  }
+}
+
+async function attachLocationPinToRecentReport(
+  contactPhone: string | null,
+  pinCoordinates: Coordinates,
+  locationLabel?: string
+): Promise<string> {
+  if (contactPhone) {
+    try {
+      const adminClient = createAdminClient();
+      const cutoffIso = new Date(Date.now() - LOCATION_ATTACH_WINDOW_MS).toISOString();
+
+      const { data: recentContact } = await adminClient
+        .from('report_contacts')
+        .select('report_id, created_at')
+        .eq('phone', contactPhone)
+        .gte('created_at', cutoffIso)
+        .order('created_at', { ascending: false })
+        .limit(1)
+        .maybeSingle();
+
+      if (recentContact?.report_id) {
+        const updatedLocation = formatLocationPinText(pinCoordinates, locationLabel);
+        const { data: updatedReport, error: updateError } = await adminClient
+          .from('reports')
+          .update({
+            latitude: pinCoordinates.latitude,
+            longitude: pinCoordinates.longitude,
+            location_text: updatedLocation,
+            updated_at: new Date().toISOString(),
+          })
+          .eq('id', recentContact.report_id)
+          .select('tracking_code')
+          .maybeSingle();
+
+        if (!updateError && updatedReport?.tracking_code) {
+          return `Location pin attached to your complaint!\nTracking ID: ${updatedReport.tracking_code}\nCoordinates: ${pinCoordinates.latitude.toFixed(5)}, ${pinCoordinates.longitude.toFixed(5)}`;
+        }
+      }
+    } catch (error) {
+      console.error('WhatsApp location pin attachment error:', error);
+    }
+  }
+
+  return 'Location pin received! Please send a short description of the civic issue (and optionally a photo) first, then share your location pin.';
+}
+
+interface SaveComplaintInput {
+  contactPhone: string | null;
+  body: string;
+  mediaContentType: string;
+  hasMedia: boolean;
+  pinCoordinates: Coordinates | null;
+  locationLabel?: string;
+  provider: 'whatsapp-meta' | 'whatsapp-twilio';
+  resolveEvidenceUrl: (trackingCode: string) => Promise<string | null>;
+}
+
+async function saveWhatsAppComplaint(input: SaveComplaintInput): Promise<string> {
+  const description = normalizeDescription(input.body, input.mediaContentType);
+  const matchedLocalityCoords = input.pinCoordinates
+    ? null
+    : resolveReportCoordinates(undefined, undefined, description);
+  const coordinates = input.pinCoordinates ?? matchedLocalityCoords ?? DEFAULT_COORDINATES;
+
+  const locationText = input.pinCoordinates
+    ? formatLocationPinText(input.pinCoordinates, input.locationLabel)
+    : matchedLocalityCoords
+      ? 'Locality detected from WhatsApp report'
+      : 'Location pending (reported via WhatsApp)';
+
+  const triage = determineGrievanceTriage({
+    description,
+    locationText,
+  });
+
+  const hasPhoto =
+    input.hasMedia &&
+    (!input.mediaContentType || input.mediaContentType.toLowerCase().startsWith('image/'));
+
+  try {
+    const adminClient = createAdminClient();
+    let trackingCode = '';
+    let reportId: string | null = null;
+    let lastError: { code?: string; message?: string } | null = null;
+
+    for (let attempt = 0; attempt < MAX_TRACKING_CODE_RETRIES; attempt++) {
+      const candidateCode = generateWhatsAppTrackingCode();
+
+      const { data, error } = await adminClient.rpc('create_citizen_report_transaction', {
+        p_tracking_code: candidateCode,
+        p_description: description,
+        p_citizen_category: null,
+        p_location_text: locationText,
+        p_latitude: coordinates.latitude,
+        p_longitude: coordinates.longitude,
+        p_contact_name: null,
+        p_contact_email: null,
+        p_contact_phone: input.contactPhone,
+        p_consent_contact: Boolean(input.contactPhone),
+        p_ai_summary: triage.bilingualSummary.en,
+        p_ai_category: triage.category,
+        p_category_confidence: 0.5,
+        p_severity_level: triage.severityLevel,
+        p_severity_score: triage.severityScore,
+        p_severity_rationale: triage.severityRationale,
+        p_provider: input.provider,
+        p_model: 'none',
+        p_prompt_version: 'v1.2-whatsapp',
+        p_recommended_department: triage.recommendedDepartment,
+        p_ward_or_locality: triage.wardOrLocality,
+        p_landmark: triage.landmark,
+        p_defect_description: triage.defectDescription,
+        p_reported_duration: triage.reportedDuration,
+        p_priority_code: triage.priorityCode,
+        p_bilingual_summary: triage.bilingualSummary,
+        p_repeat_report_count: 0,
+        p_community_impact_escalated: false,
+        p_hotspot_check_available: false,
+      });
+
+      if (!error && data) {
+        trackingCode = candidateCode;
+        reportId = data as string;
+        lastError = null;
+        break;
+      }
+
+      lastError = error ?? { message: 'Empty report ID returned from database.' };
+
+      // Retry only on unique constraint collision (tracking_code)
+      if (error?.code !== '23505') {
+        break;
+      }
+    }
+
+    if (!reportId || !trackingCode) {
+      console.error('WhatsApp complaint persistence failed:', lastError);
+      return ERROR_MESSAGE;
+    }
+
+    let evidenceStored = false;
+    if (input.hasMedia) {
+      const storedMediaUrl = await input.resolveEvidenceUrl(trackingCode);
+      if (storedMediaUrl && isHttpUrl(storedMediaUrl)) {
+        const { error: evidenceError } = await adminClient.from('report_evidence').insert({
+          report_id: reportId,
+          type: 'url',
+          external_url: storedMediaUrl,
+          mime_type: input.mediaContentType || 'image/jpeg',
+        });
+
+        if (evidenceError) {
+          console.warn('WhatsApp media evidence persistence warning:', evidenceError);
+        } else {
+          evidenceStored = true;
+        }
+      }
+    }
+
+    const receivedItems: string[] = [];
+    if (input.hasMedia) {
+      if (evidenceStored) {
+        receivedItems.push(hasPhoto ? 'Photo received' : 'Media attachment received');
+      } else {
+        receivedItems.push('Photo could not be saved (please re-send if needed)');
+      }
+    }
+    if (input.pinCoordinates) {
+      receivedItems.push('Location pin received');
+    }
+
+    const lines = [
+      'Thank you! Your civic complaint has been logged with NagarMitra.',
+      `Tracking ID: ${trackingCode}`,
+      `Department: ${triage.recommendedDepartment} (${triage.priorityCode})`,
+    ];
+
+    if (receivedItems.length > 0) {
+      lines.push(`Attachments: ${receivedItems.join(' | ')}`);
+    } else {
+      lines.push('Tip: You can reply with a location pin (Attach → Location) to mark the exact spot.');
+    }
+
+    const appBaseUrl = getAppBaseUrl();
+    if (appBaseUrl) {
+      lines.push(`Track status: ${appBaseUrl}/track/${encodeURIComponent(trackingCode)}`);
+    }
+
+    return lines.join('\n');
+  } catch (error: unknown) {
+    console.error('Unexpected WhatsApp webhook error:', error);
+    return ERROR_MESSAGE;
+  }
+}
+
+function verifyMetaSignature(rawBody: string, signatureHeader: string | null): boolean {
+  const appSecret = process.env.WHATSAPP_APP_SECRET?.trim();
+  if (!appSecret) {
+    // Enforce HMAC validation whenever WHATSAPP_APP_SECRET is configured.
+    return true;
+  }
+  if (!signatureHeader || !signatureHeader.startsWith('sha256=')) {
+    return false;
+  }
+  const expected =
+    'sha256=' + crypto.createHmac('sha256', appSecret).update(rawBody).digest('hex');
+  return safeEqual(signatureHeader, expected);
+}
+
+async function handleMetaWebhook(request: NextRequest, rawBody: string): Promise<Response> {
+  const signature = request.headers.get('x-hub-signature-256')?.trim() ?? null;
+  if (!verifyMetaSignature(rawBody, signature)) {
+    return new Response('Forbidden: Invalid Meta webhook signature.', { status: 403 });
+  }
+
+  let payload: MetaWebhookPayload;
+  try {
+    payload = JSON.parse(rawBody) as MetaWebhookPayload;
+  } catch {
+    return new Response('Invalid JSON payload.', { status: 400 });
+  }
+
+  const messages: MetaIncomingMessage[] = [];
+  for (const entry of payload.entry ?? []) {
+    for (const change of entry.changes ?? []) {
+      for (const message of change.value?.messages ?? []) {
+        messages.push(message);
+      }
+    }
+  }
+
+  // Delivery receipts / status updates contain no messages — acknowledge immediately.
+  if (messages.length === 0) {
+    return Response.json({ received: true }, { status: 200 });
+  }
+
+  for (const message of messages) {
+    const senderWaId = message.from?.trim() ?? '';
+    if (!senderWaId) continue;
+
+    const contactPhone = normalizeMetaPhoneNumber(senderWaId);
+
+    if (message.type === 'location') {
+      const pinCoordinates = parsePinCoordinates(
+        message.location?.latitude,
+        message.location?.longitude
+      );
+      if (!pinCoordinates) {
+        await sendMetaTextMessage(senderWaId, PROMPT_MESSAGE);
+        continue;
+      }
+
+      const label = [message.location?.name, message.location?.address]
+        .filter(Boolean)
+        .join(', ');
+      const replyText = await attachLocationPinToRecentReport(contactPhone, pinCoordinates, label);
+      await sendMetaTextMessage(senderWaId, replyText);
+      continue;
+    }
+
+    if (message.type === 'text') {
+      const body = message.text?.body?.trim() ?? '';
+      if (!body) {
+        await sendMetaTextMessage(senderWaId, PROMPT_MESSAGE);
+        continue;
+      }
+
+      const replyText = await saveWhatsAppComplaint({
+        contactPhone,
+        body,
+        mediaContentType: '',
+        hasMedia: false,
+        pinCoordinates: null,
+        provider: 'whatsapp-meta',
+        resolveEvidenceUrl: async () => null,
+      });
+      await sendMetaTextMessage(senderWaId, replyText);
+      continue;
+    }
+
+    if (message.type === 'image') {
+      const mediaId = message.image?.id?.trim() ?? '';
+      const mediaContentType = message.image?.mime_type?.trim() || 'image/jpeg';
+      const body = message.image?.caption?.trim() ?? '';
+
+      if (!mediaId && !body) {
+        await sendMetaTextMessage(senderWaId, PROMPT_MESSAGE);
+        continue;
+      }
+
+      const replyText = await saveWhatsAppComplaint({
+        contactPhone,
+        body,
+        mediaContentType,
+        hasMedia: Boolean(mediaId),
+        pinCoordinates: null,
+        provider: 'whatsapp-meta',
+        resolveEvidenceUrl: async () =>
+          mediaId ? mirrorMetaMediaToCloudinary(mediaId, mediaContentType) : null,
+      });
+      await sendMetaTextMessage(senderWaId, replyText);
+      continue;
+    }
+
+    await sendMetaTextMessage(senderWaId, PROMPT_MESSAGE);
+  }
+
+  return Response.json({ received: true }, { status: 200 });
+}
+
+async function handleTwilioWebhook(request: NextRequest, rawBody: string): Promise<Response> {
   const formParams = new URLSearchParams(rawBody);
   const params: Record<string, string> = {};
   for (const [key, value] of formParams.entries()) {
@@ -254,194 +744,71 @@ export async function POST(request: NextRequest) {
   const mediaUrl0 = params.MediaUrl0?.trim() ?? '';
   const mediaContentType0 = params.MediaContentType0?.trim() ?? '';
   const pinCoordinates = parsePinCoordinates(params.Latitude?.trim(), params.Longitude?.trim());
+  const contactPhone = normalizePhoneNumber(from);
 
   if (!body && !mediaUrl0) {
-    // WhatsApp sends a location pin as its own message (empty Body & no media).
-    // If the user just submitted a report within the last 15 minutes, attach the pin to it.
     if (pinCoordinates) {
-      const contactPhone = normalizePhoneNumber(from);
-      if (contactPhone) {
-        try {
-          const adminClient = createAdminClient();
-          const cutoffIso = new Date(Date.now() - LOCATION_ATTACH_WINDOW_MS).toISOString();
-
-          const { data: recentContact } = await adminClient
-            .from('report_contacts')
-            .select('report_id, created_at')
-            .eq('phone', contactPhone)
-            .gte('created_at', cutoffIso)
-            .order('created_at', { ascending: false })
-            .limit(1)
-            .maybeSingle();
-
-          if (recentContact?.report_id) {
-            const updatedLocation = `Shared via WhatsApp pin (${pinCoordinates.latitude.toFixed(5)}, ${pinCoordinates.longitude.toFixed(5)})`;
-            const { data: updatedReport, error: updateError } = await adminClient
-              .from('reports')
-              .update({
-                latitude: pinCoordinates.latitude,
-                longitude: pinCoordinates.longitude,
-                location_text: updatedLocation,
-                updated_at: new Date().toISOString(),
-              })
-              .eq('id', recentContact.report_id)
-              .select('tracking_code')
-              .maybeSingle();
-
-            if (!updateError && updatedReport?.tracking_code) {
-              return twimlResponse(
-                `Location pin attached to your complaint!\nTracking ID: ${updatedReport.tracking_code}\nCoordinates: ${pinCoordinates.latitude.toFixed(5)}, ${pinCoordinates.longitude.toFixed(5)}`
-              );
-            }
-          }
-        } catch (error) {
-          console.error('WhatsApp location pin attachment error:', error);
-        }
-      }
-
-      return twimlResponse(
-        'Location pin received! Please send a short description of the civic issue (and optionally a photo) first, then share your location pin.'
-      );
+      const replyText = await attachLocationPinToRecentReport(contactPhone, pinCoordinates);
+      return twimlResponse(replyText);
     }
 
-    return twimlResponse(
-      'Please describe the civic issue you would like to report. You can also attach a photo or share a location pin so our team can respond faster.'
-    );
+    return twimlResponse(PROMPT_MESSAGE);
   }
 
-  const description = normalizeDescription(body, mediaContentType0);
-  const matchedLocalityCoords = pinCoordinates
-    ? null
-    : resolveReportCoordinates(undefined, undefined, description);
-  const coordinates = pinCoordinates ?? matchedLocalityCoords ?? DEFAULT_COORDINATES;
-
-  const locationText = pinCoordinates
-    ? `Shared via WhatsApp pin (${pinCoordinates.latitude.toFixed(5)}, ${pinCoordinates.longitude.toFixed(5)})`
-    : matchedLocalityCoords
-      ? 'Locality detected from WhatsApp report'
-      : 'Location pending (reported via WhatsApp)';
-
-  const triage = determineGrievanceTriage({
-    description,
-    locationText,
+  const replyText = await saveWhatsAppComplaint({
+    contactPhone,
+    body,
+    mediaContentType: mediaContentType0,
+    hasMedia: Boolean(mediaUrl0),
+    pinCoordinates,
+    provider: 'whatsapp-twilio',
+    resolveEvidenceUrl: async (trackingCode) =>
+      mediaUrl0 && isHttpUrl(mediaUrl0)
+        ? mirrorTwilioMediaToCloudinary(mediaUrl0, mediaContentType0, trackingCode)
+        : null,
   });
 
-  const contactPhone = normalizePhoneNumber(from);
-  const hasPhoto = Boolean(
-    mediaUrl0 && (!mediaContentType0 || mediaContentType0.toLowerCase().startsWith('image/'))
-  );
+  return twimlResponse(replyText);
+}
 
-  try {
-    const adminClient = createAdminClient();
-    let trackingCode = '';
-    let reportId: string | null = null;
-    let lastError: { code?: string; message?: string } | null = null;
+/**
+ * Meta WhatsApp Cloud API webhook verification handshake.
+ */
+export async function GET(request: NextRequest) {
+  const mode = request.nextUrl.searchParams.get('hub.mode');
+  const token = request.nextUrl.searchParams.get('hub.verify_token')?.trim() ?? '';
+  const challenge = request.nextUrl.searchParams.get('hub.challenge') ?? '';
+  const expectedToken = process.env.WHATSAPP_VERIFY_TOKEN?.trim() ?? '';
 
-    for (let attempt = 0; attempt < MAX_TRACKING_CODE_RETRIES; attempt++) {
-      const candidateCode = generateWhatsAppTrackingCode();
-
-      const { data, error } = await adminClient.rpc('create_citizen_report_transaction', {
-        p_tracking_code: candidateCode,
-        p_description: description,
-        p_citizen_category: null,
-        p_location_text: locationText,
-        p_latitude: coordinates.latitude,
-        p_longitude: coordinates.longitude,
-        p_contact_name: null,
-        p_contact_email: null,
-        p_contact_phone: contactPhone,
-        p_consent_contact: Boolean(contactPhone),
-        p_ai_summary: triage.bilingualSummary.en,
-        p_ai_category: triage.category,
-        p_category_confidence: 0.5,
-        p_severity_level: triage.severityLevel,
-        p_severity_score: triage.severityScore,
-        p_severity_rationale: triage.severityRationale,
-        p_provider: 'whatsapp-deterministic',
-        p_model: 'none',
-        p_prompt_version: 'v1.1-whatsapp',
-        p_recommended_department: triage.recommendedDepartment,
-        p_ward_or_locality: triage.wardOrLocality,
-        p_landmark: triage.landmark,
-        p_defect_description: triage.defectDescription,
-        p_reported_duration: triage.reportedDuration,
-        p_priority_code: triage.priorityCode,
-        p_bilingual_summary: triage.bilingualSummary,
-        p_repeat_report_count: 0,
-        p_community_impact_escalated: false,
-        p_hotspot_check_available: false,
-      });
-
-      if (!error && data) {
-        trackingCode = candidateCode;
-        reportId = data as string;
-        lastError = null;
-        break;
-      }
-
-      lastError = error ?? { message: 'Empty report ID returned from database.' };
-
-      // Retry only on unique constraint collision (tracking_code)
-      if (error?.code !== '23505') {
-        break;
-      }
-    }
-
-    if (!reportId || !trackingCode) {
-      console.error('WhatsApp complaint persistence failed:', lastError);
-      return twimlResponse(
-        'Sorry, we could not log your complaint right now due to a temporary issue. Please try again in a few minutes.'
-      );
-    }
-
-    if (mediaUrl0 && isHttpUrl(mediaUrl0)) {
-      const storedMediaUrl = await persistWhatsAppMediaUrl(
-        mediaUrl0,
-        mediaContentType0,
-        trackingCode
-      );
-      const { error: evidenceError } = await adminClient.from('report_evidence').insert({
-        report_id: reportId,
-        type: 'url',
-        external_url: storedMediaUrl,
-        mime_type: mediaContentType0 || 'image/jpeg',
-      });
-
-      if (evidenceError) {
-        console.warn('WhatsApp media evidence persistence warning:', evidenceError);
-      }
-    }
-
-    const receivedItems: string[] = [];
-    if (mediaUrl0) {
-      receivedItems.push(hasPhoto ? 'Photo received' : 'Media attachment received');
-    }
-    if (pinCoordinates) {
-      receivedItems.push('Location pin received');
-    }
-
-    const lines = [
-      'Thank you! Your civic complaint has been logged with NagarMitra.',
-      `Tracking ID: ${trackingCode}`,
-      `Department: ${triage.recommendedDepartment} (${triage.priorityCode})`,
-    ];
-
-    if (receivedItems.length > 0) {
-      lines.push(`Attachments: ${receivedItems.join(' | ')}`);
-    } else {
-      lines.push('Tip: Next time, you can also attach a photo or share a location pin.');
-    }
-
-    const appBaseUrl = getAppBaseUrl();
-    if (appBaseUrl) {
-      lines.push(`Track status: ${appBaseUrl}/track/${encodeURIComponent(trackingCode)}`);
-    }
-
-    return twimlResponse(lines.join('\n'));
-  } catch (error: unknown) {
-    console.error('Unexpected WhatsApp webhook error:', error);
-    return twimlResponse(
-      'Sorry, we could not log your complaint right now due to a temporary issue. Please try again in a few minutes.'
-    );
+  if (mode === 'subscribe' && expectedToken && safeEqual(token, expectedToken)) {
+    return new Response(challenge, {
+      status: 200,
+      headers: {
+        'Content-Type': 'text/plain; charset=utf-8',
+        'Cache-Control': 'no-store',
+      },
+    });
   }
+
+  return new Response('Forbidden', { status: 403 });
+}
+
+/**
+ * Handles incoming WhatsApp messages from both Meta WhatsApp Cloud API (JSON)
+ * and Twilio WhatsApp (application/x-www-form-urlencoded).
+ */
+export async function POST(request: NextRequest) {
+  let rawBody: string;
+  try {
+    rawBody = await request.text();
+  } catch {
+    return new Response('Invalid request body.', { status: 400 });
+  }
+
+  const contentType = request.headers.get('content-type')?.toLowerCase() ?? '';
+  if (contentType.includes('application/json')) {
+    return handleMetaWebhook(request, rawBody);
+  }
+
+  return handleTwilioWebhook(request, rawBody);
 }

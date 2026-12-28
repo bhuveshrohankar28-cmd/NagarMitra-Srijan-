@@ -1,8 +1,14 @@
-import { POST } from '@/app/api/whatsapp/route';
+import { GET, POST } from '@/app/api/whatsapp/route';
 import { generateWhatsAppTrackingCode } from '@/features/reporting/domain/generateTrackingCode';
+import crypto from 'node:crypto';
 import { NextRequest } from 'next/server';
 import twilio from 'twilio';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+const mockUploadImageToCloudinary = vi.fn();
+vi.mock('@/features/reporting/infrastructure/cloudinary.service', () => ({
+  uploadImageToCloudinary: (...args: unknown[]) => mockUploadImageToCloudinary(...args),
+}));
 
 const mockRpc = vi.fn();
 const mockInsert = vi.fn();
@@ -315,5 +321,245 @@ describe('WhatsApp Twilio Webhook Route', () => {
     expect(xml).toContain('Location pin attached to your complaint!');
     expect(xml).toContain('Tracking ID: NM-ABCD');
     expect(mockRpc).not.toHaveBeenCalled();
+  });
+});
+
+describe('Meta WhatsApp Cloud API Webhook Route', () => {
+  const originalEnv = { ...process.env };
+  const originalFetch = global.fetch;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    process.env.NEXT_PUBLIC_APP_URL = TEST_APP_URL;
+    process.env.WHATSAPP_VERIFY_TOKEN = 'verify_secret_123';
+    process.env.WHATSAPP_ACCESS_TOKEN = 'meta_access_token_xyz';
+    process.env.WHATSAPP_PHONE_NUMBER_ID = '123456789012345';
+    process.env.WHATSAPP_APP_SECRET = 'meta_app_secret_abc';
+    process.env.CLOUDINARY_CLOUD_NAME = 'demo-cloud';
+    process.env.CLOUDINARY_API_KEY = 'demo-key';
+    process.env.CLOUDINARY_API_SECRET = 'demo-secret';
+    mockRpc.mockResolvedValue({ data: 'report-uuid-meta', error: null });
+    mockInsert.mockResolvedValue({ error: null });
+    mockUploadImageToCloudinary.mockResolvedValue({
+      url: 'https://res.cloudinary.com/demo-cloud/image/upload/v1/wa-photo.jpg',
+      publicId: 'wa-photo',
+    });
+  });
+
+  afterEach(() => {
+    process.env = { ...originalEnv };
+    global.fetch = originalFetch;
+  });
+
+  function signMetaPayload(rawBody: string): string {
+    return (
+      'sha256=' +
+      crypto
+        .createHmac('sha256', process.env.WHATSAPP_APP_SECRET!)
+        .update(rawBody)
+        .digest('hex')
+    );
+  }
+
+  function buildMetaPostRequest(payload: unknown, signatureOverride?: string): NextRequest {
+    const rawBody = JSON.stringify(payload);
+    return new NextRequest(WEBHOOK_URL, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-hub-signature-256': signatureOverride ?? signMetaPayload(rawBody),
+      },
+      body: rawBody,
+    });
+  }
+
+  it('verifies Meta webhook GET handshake with matching verify token', async () => {
+    const req = new NextRequest(
+      `${WEBHOOK_URL}?hub.mode=subscribe&hub.verify_token=verify_secret_123&hub.challenge=challenge_42`,
+      { method: 'GET' }
+    );
+    const res = await GET(req);
+    expect(res.status).toBe(200);
+    expect(await res.text()).toBe('challenge_42');
+  });
+
+  it('rejects Meta webhook GET handshake with mismatched verify token', async () => {
+    const req = new NextRequest(
+      `${WEBHOOK_URL}?hub.mode=subscribe&hub.verify_token=wrong&hub.challenge=challenge_42`,
+      { method: 'GET' }
+    );
+    const res = await GET(req);
+    expect(res.status).toBe(403);
+  });
+
+  it('rejects Meta webhook POST when x-hub-signature-256 is invalid', async () => {
+    const req = buildMetaPostRequest({ entry: [] }, 'sha256=deadbeef');
+    const res = await POST(req);
+    expect(res.status).toBe(403);
+  });
+
+  it('acknowledges status-only Meta webhook payloads without creating reports', async () => {
+    const req = buildMetaPostRequest({
+      entry: [
+        {
+          changes: [{ value: { statuses: [{ id: 'wamid.1', status: 'delivered' }] } }],
+        },
+      ],
+    });
+    const res = await POST(req);
+    expect(res.status).toBe(200);
+    expect(mockRpc).not.toHaveBeenCalled();
+  });
+
+  it('saves Meta text complaint and sends custom Tracking ID reply via Graph API', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(new Response('{}', { status: 200 }));
+    global.fetch = fetchMock;
+
+    const req = buildMetaPostRequest({
+      entry: [
+        {
+          changes: [
+            {
+              value: {
+                messages: [
+                  {
+                    id: 'wamid.text1',
+                    from: '919876543210',
+                    type: 'text',
+                    text: { body: 'Huge pothole near Rajapeth square' },
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      ],
+    });
+
+    const res = await POST(req);
+    expect(res.status).toBe(200);
+    expect(mockRpc).toHaveBeenCalledTimes(1);
+    const [, rpcArgs] = mockRpc.mock.calls[0];
+    expect(rpcArgs.p_tracking_code).toMatch(/^NM-[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{4}$/);
+    expect(rpcArgs.p_contact_phone).toBe('+919876543210');
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [sendUrl, sendInit] = fetchMock.mock.calls[0];
+    expect(sendUrl).toContain('/123456789012345/messages');
+    const sentPayload = JSON.parse(String(sendInit.body));
+    expect(sentPayload.to).toBe('919876543210');
+    expect(sentPayload.text.body).toContain(`Tracking ID: ${rpcArgs.p_tracking_code}`);
+    expect(sentPayload.text.body).toContain(`${TEST_APP_URL}/track/${rpcArgs.p_tracking_code}`);
+  });
+
+  it('downloads Meta image, uploads to Cloudinary, stores CDN URL, and confirms photo', async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      void init;
+      const url = String(input);
+      if (url.includes('/media-123')) {
+        return new Response(
+          JSON.stringify({
+            url: 'https://lookaside.fbsbx.com/whatsapp_business/attachments/?mid=123',
+            mime_type: 'image/jpeg',
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      }
+      if (url.includes('fbsbx.com')) {
+        return new Response(new Uint8Array([1, 2, 3, 4]), {
+          status: 200,
+          headers: { 'content-type': 'image/jpeg' },
+        });
+      }
+      return new Response('{}', { status: 200 });
+    });
+    global.fetch = fetchMock;
+
+    const req = buildMetaPostRequest({
+      entry: [
+        {
+          changes: [
+            {
+              value: {
+                messages: [
+                  {
+                    id: 'wamid.img1',
+                    from: '919876543210',
+                    type: 'image',
+                    image: {
+                      id: 'media-123',
+                      mime_type: 'image/jpeg',
+                      caption: 'Broken streetlight near Camp Area',
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      ],
+    });
+
+    const res = await POST(req);
+    expect(res.status).toBe(200);
+    expect(mockUploadImageToCloudinary).toHaveBeenCalledTimes(1);
+    expect(mockInsert).toHaveBeenCalledWith({
+      report_id: 'report-uuid-meta',
+      type: 'url',
+      external_url: 'https://res.cloudinary.com/demo-cloud/image/upload/v1/wa-photo.jpg',
+      mime_type: 'image/jpeg',
+    });
+
+    const sendCall = fetchMock.mock.calls.find(([u]) => String(u).includes('/messages'));
+    expect(sendCall).toBeTruthy();
+    const sentPayload = JSON.parse(String(sendCall?.[1]?.body));
+    expect(sentPayload.text.body).toContain('Photo received');
+  });
+
+  it('attaches standalone Meta location pin to the sender recent complaint', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(new Response('{}', { status: 200 }));
+    global.fetch = fetchMock;
+    mockContactMaybeSingle.mockResolvedValueOnce({
+      data: { report_id: 'report-uuid-meta', created_at: new Date().toISOString() },
+      error: null,
+    });
+    mockUpdateReportMaybeSingle.mockResolvedValueOnce({
+      data: { tracking_code: 'NM-WXYZ' },
+      error: null,
+    });
+
+    const req = buildMetaPostRequest({
+      entry: [
+        {
+          changes: [
+            {
+              value: {
+                messages: [
+                  {
+                    id: 'wamid.loc1',
+                    from: '919876543210',
+                    type: 'location',
+                    location: {
+                      latitude: 20.9343,
+                      longitude: 77.7521,
+                      name: 'Irwin Square',
+                      address: 'Amravati',
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      ],
+    });
+
+    const res = await POST(req);
+    expect(res.status).toBe(200);
+    expect(mockRpc).not.toHaveBeenCalled();
+
+    const sentPayload = JSON.parse(String(fetchMock.mock.calls[0][1].body));
+    expect(sentPayload.text.body).toContain('Location pin attached to your complaint!');
+    expect(sentPayload.text.body).toContain('Tracking ID: NM-WXYZ');
   });
 });
