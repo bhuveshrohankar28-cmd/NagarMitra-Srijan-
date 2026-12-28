@@ -3,6 +3,22 @@ import { NextResponse, type NextRequest } from 'next/server';
 import { getSupabasePublicConfig } from './shared/infrastructure/supabase/config';
 
 export async function middleware(request: NextRequest) {
+  // Handle Twilio webhooks mistakenly sent to the root URL ("/") by rewriting to /api/whatsapp
+  if (request.nextUrl.pathname === '/') {
+    if (request.method === 'POST' && request.headers.has('x-twilio-signature')) {
+      const requestHeaders = new Headers(request.headers);
+      requestHeaders.set('x-twilio-root-rewrite', '1');
+      const url = request.nextUrl.clone();
+      url.pathname = '/api/whatsapp';
+      return NextResponse.rewrite(url, {
+        request: {
+          headers: requestHeaders,
+        },
+      });
+    }
+    return NextResponse.next();
+  }
+
   let response = NextResponse.next({
     request: {
       headers: request.headers,
@@ -63,5 +79,5 @@ export async function middleware(request: NextRequest) {
 }
 
 export const config = {
-  matcher: ['/government/:path*'],
+  matcher: ['/', '/government/:path*'],
 };

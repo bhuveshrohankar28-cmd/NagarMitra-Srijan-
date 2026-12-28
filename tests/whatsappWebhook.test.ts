@@ -232,4 +232,29 @@ describe('WhatsApp Twilio Webhook Route', () => {
     expect(xml.toLowerCase()).toContain('sorry');
     errorSpy.mockRestore();
   });
+
+  it('accepts root-rewritten Twilio webhooks signed against the base URL', async () => {
+    for (const signedRootUrl of [TEST_APP_URL, `${TEST_APP_URL}/`]) {
+      const params = {
+        From: 'whatsapp:+919876543210',
+        Body: 'Garbage not picked up near Rajapeth',
+      };
+      const signature = twilio.getExpectedTwilioSignature(TEST_AUTH_TOKEN, signedRootUrl, params);
+      const req = new NextRequest(WEBHOOK_URL, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/x-www-form-urlencoded',
+          'x-twilio-signature': signature,
+          'x-twilio-root-rewrite': '1',
+        },
+        body: new URLSearchParams(params).toString(),
+      });
+
+      const res = await POST(req);
+      const xml = await res.text();
+
+      expect(res.status).toBe(200);
+      expect(xml).toContain('Tracking ID: NM-');
+    }
+  });
 });

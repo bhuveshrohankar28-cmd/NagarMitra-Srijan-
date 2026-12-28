@@ -48,22 +48,35 @@ function getAppBaseUrl(): string | null {
   }
 }
 
-function buildWebhookValidationUrl(request: NextRequest): string {
+function buildWebhookValidationUrls(request: NextRequest): string[] {
   const requestUrl = new URL(request.url);
+  const rewrittenFromRoot = request.headers.get('x-twilio-root-rewrite') === '1';
   const configuredBaseUrl = getAppBaseUrl();
+
+  let originBase: string;
   if (configuredBaseUrl) {
-    return `${configuredBaseUrl}${requestUrl.pathname}${requestUrl.search}`;
+    originBase = configuredBaseUrl;
+  } else {
+    const forwardedProto = request.headers.get('x-forwarded-proto')?.split(',')[0]?.trim();
+    const forwardedHost = request.headers.get('x-forwarded-host')?.split(',')[0]?.trim();
+    const host = forwardedHost || request.headers.get('host')?.trim();
+    if (host) {
+      const proto = forwardedProto || requestUrl.protocol.replace(/:$/, '') || 'https';
+      originBase = `${proto}://${host}`;
+    } else {
+      originBase = requestUrl.origin;
+    }
   }
 
-  const forwardedProto = request.headers.get('x-forwarded-proto')?.split(',')[0]?.trim();
-  const forwardedHost = request.headers.get('x-forwarded-host')?.split(',')[0]?.trim();
-  const host = forwardedHost || request.headers.get('host')?.trim();
-  if (host) {
-    const proto = forwardedProto || requestUrl.protocol.replace(/:$/, '') || 'https';
-    return `${proto}://${host}${requestUrl.pathname}${requestUrl.search}`;
+  if (rewrittenFromRoot) {
+    // Twilio signs the exact root URL string configured in the Console (with or without trailing slash)
+    return [
+      `${originBase}${requestUrl.search}`,
+      `${originBase}/${requestUrl.search}`,
+    ];
   }
 
-  return request.url;
+  return [`${originBase}${requestUrl.pathname}${requestUrl.search}`];
 }
 
 function parsePinCoordinates(
@@ -145,8 +158,10 @@ export async function POST(request: NextRequest) {
       });
     }
 
-    const webhookUrl = buildWebhookValidationUrl(request);
-    const isValid = twilio.validateRequest(authToken, signature, webhookUrl, params);
+    const webhookUrls = buildWebhookValidationUrls(request);
+    const isValid = webhookUrls.some((webhookUrl) =>
+      twilio.validateRequest(authToken, signature, webhookUrl, params)
+    );
 
     if (!isValid) {
       return new Response('Forbidden: Invalid Twilio webhook signature.', {
