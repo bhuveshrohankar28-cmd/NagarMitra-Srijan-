@@ -37,6 +37,22 @@ interface RawDashboardReport {
   report_evidence: { external_url: string | null }[] | null;
 }
 
+function resolveDashboardEvidenceUrl(reportId: string, rawUrl: string | null): string | null {
+  if (!rawUrl) return null;
+  try {
+    const parsed = new URL(rawUrl);
+    if (
+      parsed.protocol === 'https:' &&
+      (parsed.hostname === 'api.twilio.com' || parsed.hostname.endsWith('.twiliocdn.com'))
+    ) {
+      return `/api/whatsapp/media?reportId=${encodeURIComponent(reportId)}`;
+    }
+  } catch {
+    return rawUrl;
+  }
+  return rawUrl;
+}
+
 export default async function GovernmentDashboardPage() {
   const adminClient = createAdminClient();
   const { data: rawReports, error } = await adminClient
@@ -96,7 +112,10 @@ export default async function GovernmentDashboardPage() {
       defectDescription: report.defect_description,
       reportedDuration: report.reported_duration,
       bilingualSummary: report.bilingual_summary,
-      evidenceUrl: report.report_evidence?.find((evidence) => evidence.external_url)?.external_url || null,
+      evidenceUrl: resolveDashboardEvidenceUrl(
+        report.id,
+        report.report_evidence?.find((evidence) => evidence.external_url)?.external_url || null
+      ),
       latitude: report.latitude ?? undefined,
       longitude: report.longitude ?? undefined,
     } satisfies GovernmentCommandReport;

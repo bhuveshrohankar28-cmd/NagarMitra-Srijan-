@@ -6,7 +6,37 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mockRpc = vi.fn();
 const mockInsert = vi.fn();
-const mockFrom = vi.fn(() => ({ insert: mockInsert }));
+const mockContactMaybeSingle = vi.fn();
+const mockUpdateReportMaybeSingle = vi.fn();
+const mockFrom = vi.fn((table: string) => {
+  if (table === 'report_contacts') {
+    return {
+      select: () => ({
+        eq: () => ({
+          gte: () => ({
+            order: () => ({
+              limit: () => ({
+                maybeSingle: mockContactMaybeSingle,
+              }),
+            }),
+          }),
+        }),
+      }),
+    };
+  }
+  if (table === 'reports') {
+    return {
+      update: () => ({
+        eq: () => ({
+          select: () => ({
+            maybeSingle: mockUpdateReportMaybeSingle,
+          }),
+        }),
+      }),
+    };
+  }
+  return { insert: mockInsert };
+});
 
 vi.mock('@/shared/infrastructure/supabase/admin', () => ({
   createAdminClient: () => ({
@@ -256,5 +286,34 @@ describe('WhatsApp Twilio Webhook Route', () => {
       expect(res.status).toBe(200);
       expect(xml).toContain('Tracking ID: NM-');
     }
+  });
+
+  it('attaches a follow-up WhatsApp location pin to the sender recent report', async () => {
+    mockContactMaybeSingle.mockResolvedValueOnce({
+      data: { report_id: 'report-uuid-123', created_at: new Date().toISOString() },
+      error: null,
+    });
+    mockUpdateReportMaybeSingle.mockResolvedValueOnce({
+      data: { tracking_code: 'NM-ABCD' },
+      error: null,
+    });
+
+    const req = buildWebhookRequest(
+      {
+        From: 'whatsapp:+919876543210',
+        Body: '',
+        Latitude: '20.9343',
+        Longitude: '77.7521',
+      },
+      { signWithToken: TEST_AUTH_TOKEN }
+    );
+
+    const res = await POST(req);
+    const xml = await res.text();
+
+    expect(res.status).toBe(200);
+    expect(xml).toContain('Location pin attached to your complaint!');
+    expect(xml).toContain('Tracking ID: NM-ABCD');
+    expect(mockRpc).not.toHaveBeenCalled();
   });
 });
