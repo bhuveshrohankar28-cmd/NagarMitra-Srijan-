@@ -4,6 +4,9 @@ import { RealtimeDashboardListener } from '@/features/government-management/pres
 import { createAdminClient } from '@/shared/infrastructure/supabase/admin';
 import type { Metadata } from 'next';
 
+export const dynamic = 'force-dynamic';
+export const revalidate = 0;
+
 export const metadata: Metadata = {
   title: 'Government GIS Command Console | NagarMitra',
   description: 'Live Vidarbha civic reports, ward hotspots, priority filters, and map-based dispatch.',
