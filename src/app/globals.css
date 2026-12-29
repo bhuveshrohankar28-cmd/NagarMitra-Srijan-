@@ -31,15 +31,12 @@ body {
 }
 
 .public-page {
-  background:
-    radial-gradient(circle at 88% 0%, rgba(204, 251, 241, 0.72), transparent 25rem),
-    radial-gradient(circle at 0% 35%, rgba(224, 242, 254, 0.56), transparent 26rem),
-    #f7f9f8;
+  background: #f5f4f0;
 }
 
 .public-panel {
-  background: rgba(255, 255, 255, 0.9);
-  box-shadow: 0 20px 60px rgba(15, 23, 42, 0.08);
+  background: #ffffff;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
 }
 
 .admin-card {

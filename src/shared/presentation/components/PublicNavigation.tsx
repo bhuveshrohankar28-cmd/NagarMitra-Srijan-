@@ -26,6 +26,9 @@ export function PublicNavigation() {
         {/* Desktop Navigation */}
         <nav className="flex items-center gap-1.5 text-sm font-semibold">
           <LanguageToggle />
+          <Link href="/map" className="hidden rounded-xl px-3 py-2 text-slate-600 transition hover:bg-slate-100 hover:text-slate-950 sm:inline-flex">
+            {t('publicMap')}
+          </Link>
           <Link href="/track" className="hidden rounded-xl px-3 py-2 text-slate-600 transition hover:bg-slate-100 hover:text-slate-950 sm:inline-flex">
             {t('trackReport')}
           </Link>
@@ -60,6 +63,14 @@ export function PublicNavigation() {
             >
               <span>{t('reportAnIssue')}</span>
               <ArrowUpRight className="size-4" />
+            </Link>
+            <Link
+              href="/map"
+              onClick={() => setMobileMenuOpen(false)}
+              className="flex items-center gap-2 rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 text-sm text-slate-800 hover:bg-slate-100"
+            >
+              <MapPin className="size-4 text-teal-700" />
+              <span>{t('publicMap')}</span>
             </Link>
             <Link
               href="/track"
