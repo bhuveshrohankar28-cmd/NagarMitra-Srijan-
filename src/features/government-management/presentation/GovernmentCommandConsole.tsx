@@ -1,6 +1,9 @@
 'use client';
 
-import { changeReportStatusAction } from '@/features/government-management/presentation/managementActions';
+import {
+  changeReportStatusAction,
+  deleteReportAction,
+} from '@/features/government-management/presentation/managementActions';
 import { InteractiveMap, type MapReportItem } from '@/shared/presentation/components/InteractiveMap';
 import { MUNICIPAL_DEPARTMENTS, type BilingualSummary, type PriorityCode, type ReportStatus } from '@/shared/domain/types';
 import {
@@ -122,10 +125,18 @@ export function GovernmentCommandConsole({
   const { t, language } = useLanguage();
   const [reports, updateReports] = useOptimistic(
     initialReports,
-    (current, update: { reportId: string; status: ReportStatus }) =>
-      current.map((report) => report.id === update.reportId ? { ...report, status: update.status } : report)
+    (
+      current,
+      update: { type?: 'status'; reportId: string; status: ReportStatus } | { type: 'delete'; reportId: string }
+    ) =>
+      update.type === 'delete'
+        ? current.filter((report) => report.id !== update.reportId)
+        : current.map((report) =>
+            report.id === update.reportId ? { ...report, status: update.status } : report
+          )
   );
   const [isUpdatingStatus, startStatusTransition] = useTransition();
+  const [isDeleting, startDeleteTransition] = useTransition();
   const [statusTab, setStatusTab] = useState<StatusTab>('all');
   const [search, setSearch] = useState('');
   const [department, setDepartment] = useState('all');
@@ -135,6 +146,8 @@ export function GovernmentCommandConsole({
   const [selectedReportId, setSelectedReportId] = useState<string | null>(null);
   const [summaryLanguage, setSummaryLanguage] = useState<'en' | 'local'>('en');
   const [statusError, setStatusError] = useState<string | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
   const statusCounts = useMemo(() => ({
     all: reports.length,
     open: reports.filter((report) => report.status === 'submitted').length,
@@ -186,6 +199,27 @@ export function GovernmentCommandConsole({
         router.refresh();
       } catch {
         setStatusError('Unable to update report status. Please try again.');
+      }
+    });
+  };
+
+  const handleDeleteReport = (reportId: string) => {
+    setDeleteError(null);
+    startDeleteTransition(async () => {
+      try {
+        const formData = new FormData();
+        formData.append('reportId', reportId);
+        const result = await deleteReportAction(formData);
+        if (!result.success) {
+          setDeleteError(result.error || 'Unable to delete report.');
+          return;
+        }
+        updateReports({ type: 'delete', reportId });
+        setConfirmDeleteId(null);
+        setSelectedReportId(null);
+        router.refresh();
+      } catch {
+        setDeleteError('Unable to delete report. Please try again.');
       }
     });
   };
@@ -380,7 +414,11 @@ export function GovernmentCommandConsole({
           className="fixed inset-0 z-[1000] flex justify-end bg-slate-950/30"
           role="presentation"
           onMouseDown={(event) => {
-            if (event.target === event.currentTarget) setSelectedReportId(null);
+            if (event.target === event.currentTarget) {
+              setSelectedReportId(null);
+              setConfirmDeleteId(null);
+              setDeleteError(null);
+            }
           }}
         >
           <aside
@@ -396,7 +434,11 @@ export function GovernmentCommandConsole({
               </div>
               <button
                 type="button"
-                onClick={() => setSelectedReportId(null)}
+                onClick={() => {
+                  setSelectedReportId(null);
+                  setConfirmDeleteId(null);
+                  setDeleteError(null);
+                }}
                 aria-label={t('closeIncidentDetails')}
                 className="rounded-lg border border-slate-200 p-2 text-slate-600 hover:bg-slate-100"
               >
@@ -506,6 +548,47 @@ export function GovernmentCommandConsole({
                 </div>
                 {statusError && <p role="alert" className="mt-2 text-xs font-semibold text-rose-700">{statusError}</p>}
               </form>
+              <section className="rounded-xl border border-rose-200 bg-rose-50/60 p-4">
+                <h3 className="text-sm font-extrabold text-rose-950">Delete Report</h3>
+                <p className="mt-1 text-xs text-rose-900/90">
+                  Permanently remove unwanted, spam, or test report #{selectedReport.trackingCode}.
+                </p>
+                {confirmDeleteId !== selectedReport.id ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDeleteError(null);
+                      setConfirmDeleteId(selectedReport.id);
+                    }}
+                    className="mt-3 inline-flex items-center gap-1.5 rounded-lg border border-rose-300 bg-white px-3 py-2 text-xs font-bold text-rose-700 hover:bg-rose-600 hover:text-white"
+                  >
+                    <Trash2 className="size-3.5" /> Delete report
+                  </button>
+                ) : (
+                  <div className="mt-3 flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      disabled={isDeleting}
+                      onClick={() => handleDeleteReport(selectedReport.id)}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-rose-700 px-3 py-2 text-xs font-bold text-white hover:bg-rose-800 disabled:opacity-60"
+                    >
+                      <Trash2 className="size-3.5" /> {isDeleting ? 'Deleting…' : 'Confirm delete'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isDeleting}
+                      onClick={() => {
+                        setConfirmDeleteId(null);
+                        setDeleteError(null);
+                      }}
+                      className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-bold text-slate-700 hover:bg-slate-50 disabled:opacity-60"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                )}
+                {deleteError && <p role="alert" className="mt-2 text-xs font-semibold text-rose-700">{deleteError}</p>}
+              </section>
             </div>
           </aside>
         </div>

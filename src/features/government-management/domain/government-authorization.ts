@@ -16,3 +16,7 @@ export function resolveTrustedGovernmentRole(appMetadata: Record<string, unknown
 export function canUpdateGovernmentReports(role: string): boolean {
   return role === 'admin' || role === 'dispatcher' || role === 'department_officer';
 }
+
+export function canDeleteGovernmentReports(role: string): boolean {
+  return role === 'admin' || role === 'dispatcher';
+}

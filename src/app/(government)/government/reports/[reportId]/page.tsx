@@ -1,5 +1,6 @@
 import { DuplicateScoringEngine } from '@/features/duplicate-detection/application/DuplicateScoringEngine';
 import { AuditHistoryTimeline } from '@/features/government-management/presentation/AuditHistoryTimeline';
+import { DeleteReportCard } from '@/features/government-management/presentation/DeleteReportCard';
 import { DepartmentAssignmentCard } from '@/features/government-management/presentation/DepartmentAssignmentCard';
 import { ProgressNoteCard } from '@/features/government-management/presentation/ProgressNoteCard';
 import { StatusUpdateCard } from '@/features/government-management/presentation/StatusUpdateCard';
@@ -775,6 +776,12 @@ export default async function GovernmentReportDetailPage({
           {/* Add Progress Note Card */}
           <ProgressNoteCard
             reportId={reportId}
+          />
+
+          {/* Delete Unwanted Report Card */}
+          <DeleteReportCard
+            reportId={reportId}
+            trackingCode={report.tracking_code}
           />
 
           {/* Citizen Contact Info */}

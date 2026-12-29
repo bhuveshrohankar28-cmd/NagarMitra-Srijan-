@@ -5,6 +5,7 @@ import { DuplicateStatus, NoteVisibility, ReportStatus } from '@/shared/domain/t
 import { createAdminClient } from '@/shared/infrastructure/supabase/admin';
 import { createServerClientAdapter } from '@/shared/infrastructure/supabase/server';
 import {
+  canDeleteGovernmentReports,
   canUpdateGovernmentReports,
   resolveTrustedGovernmentRole,
 } from '@/features/government-management/domain/government-authorization';
@@ -85,28 +86,21 @@ export async function assignDepartmentAction(formData: FormData): Promise<Action
   return { success: true, message: `Successfully assigned case to ${deptName}.` };
 }
 
-export async function changeReportStatusAction(formData: FormData): Promise<ActionResponse> {
-  const reportId = formData.get('reportId')?.toString();
-  const requestedStatus = formData.get('newStatus')?.toString();
-  const note = formData.get('note')?.toString()?.trim();
-  const validStatuses: readonly string[] = [
-    'submitted',
-    'under_review',
-    'assigned',
-    'in_progress',
-    'resolved',
-    'rejected',
-  ];
-
-  if (!reportId || !requestedStatus || !validStatuses.includes(requestedStatus)) {
-    return { success: false, error: 'Report ID and target status are required.' };
-  }
-
-  const newStatus = requestedStatus as ReportStatus;
+async function resolveGovernmentActor(
+  actionDescription: string
+): Promise<
+  | {
+      ok: true;
+      userId: string;
+      profile: { role: string; department_id: string | null };
+      adminClient: ReturnType<typeof createAdminClient>;
+    }
+  | { ok: false; error: string }
+> {
   const sessionClient = await createServerClientAdapter();
   const { data: { user }, error: authError } = await sessionClient.auth.getUser();
   if (authError || !user) {
-    return { success: false, error: 'Sign in with a government account to update report status.' };
+    return { ok: false, error: `Sign in with a government account to ${actionDescription}.` };
   }
 
   const adminClient = createAdminClient();
@@ -118,7 +112,7 @@ export async function changeReportStatusAction(formData: FormData): Promise<Acti
 
   let profile = sessionProfile;
   if (sessionProfileError) {
-    console.error('Change Status Session Profile Lookup Error:', sessionProfileError);
+    console.error('Government Session Profile Lookup Error:', sessionProfileError);
     const { data: adminProfile, error: adminProfileError } = await adminClient
       .from('profiles')
       .select('role, department_id')
@@ -126,9 +120,9 @@ export async function changeReportStatusAction(formData: FormData): Promise<Acti
       .maybeSingle();
 
     if (adminProfileError) {
-      console.error('Change Status Admin Profile Lookup Error:', adminProfileError);
+      console.error('Government Admin Profile Lookup Error:', adminProfileError);
       return {
-        success: false,
+        ok: false,
         error: 'Unable to verify your government permissions. Check the server service-role configuration and try again.',
       };
     }
@@ -142,13 +136,13 @@ export async function changeReportStatusAction(formData: FormData): Promise<Acti
 
     if (!metadataRole) {
       return {
-        success: false,
+        ok: false,
         error: 'Your account is signed in but not provisioned as a government official. Ask an administrator to assign a trusted government role.',
       };
     }
     if (metadataRole === 'department_officer' && !departmentId) {
       return {
-        success: false,
+        ok: false,
         error: 'Your government account has no assigned department. Ask an administrator to set its department access.',
       };
     }
@@ -168,14 +162,42 @@ export async function changeReportStatusAction(formData: FormData): Promise<Acti
       .single();
 
     if (provisionError || !provisionedProfile) {
-      console.error('Change Status Trusted Profile Provisioning Error:', provisionError);
+      console.error('Government Trusted Profile Provisioning Error:', provisionError);
       return {
-        success: false,
+        ok: false,
         error: 'Your government role is verified, but your profile could not be provisioned. Check the server service-role configuration.',
       };
     }
     profile = provisionedProfile;
   }
+
+  return { ok: true, userId: user.id, profile, adminClient };
+}
+
+export async function changeReportStatusAction(formData: FormData): Promise<ActionResponse> {
+  const reportId = formData.get('reportId')?.toString();
+  const requestedStatus = formData.get('newStatus')?.toString();
+  const note = formData.get('note')?.toString()?.trim();
+  const validStatuses: readonly string[] = [
+    'submitted',
+    'under_review',
+    'assigned',
+    'in_progress',
+    'resolved',
+    'rejected',
+  ];
+
+  if (!reportId || !requestedStatus || !validStatuses.includes(requestedStatus)) {
+    return { success: false, error: 'Report ID and target status are required.' };
+  }
+
+  const newStatus = requestedStatus as ReportStatus;
+  const actor = await resolveGovernmentActor('update report status');
+  if (!actor.ok) {
+    return { success: false, error: actor.error };
+  }
+
+  const { profile, adminClient } = actor;
 
   if (!canUpdateGovernmentReports(profile.role)) {
     return { success: false, error: 'Your account is not permitted to update report status.' };
@@ -399,4 +421,73 @@ export async function updateDuplicateStatusAction(formData: FormData): Promise<v
     revalidatePath(`/government/reports/${reportId}`);
     revalidatePath('/government/dashboard');
   }
+}
+
+export async function deleteReportAction(formData: FormData): Promise<ActionResponse> {
+  const reportId = formData.get('reportId')?.toString()?.trim();
+  const reason = formData.get('reason')?.toString()?.trim() || '';
+
+  if (!reportId) {
+    return { success: false, error: 'Report ID is required.' };
+  }
+
+  const actor = await resolveGovernmentActor('delete reports');
+  if (!actor.ok) {
+    return { success: false, error: actor.error };
+  }
+
+  const { userId, profile, adminClient } = actor;
+  if (!canDeleteGovernmentReports(profile.role)) {
+    return { success: false, error: 'Only admins and dispatchers can delete reports.' };
+  }
+
+  const { data: existingReport, error: fetchErr } = await adminClient
+    .from('reports')
+    .select('id, tracking_code, final_category, status')
+    .eq('id', reportId)
+    .maybeSingle();
+
+  if (fetchErr || !existingReport) {
+    return { success: false, error: 'Report not found.' };
+  }
+
+  const { error: deleteErr } = await adminClient
+    .from('reports')
+    .delete()
+    .eq('id', reportId);
+
+  if (deleteErr) {
+    console.error('Delete Report Error:', deleteErr);
+    return { success: false, error: deleteErr.message || 'Failed to delete report.' };
+  }
+
+  try {
+    await adminClient.from('audit_logs').insert({
+      actor_id: userId,
+      action: 'delete_report',
+      entity_type: 'report',
+      entity_id: reportId,
+      metadata: {
+        tracking_code: existingReport.tracking_code,
+        category: existingReport.final_category,
+        status: existingReport.status,
+        reason: reason || null,
+      },
+    });
+  } catch (auditErr) {
+    console.warn('Delete report audit log warning:', auditErr);
+  }
+
+  revalidatePath('/government/dashboard');
+  revalidatePath('/map');
+  revalidatePath('/track');
+  revalidatePath(`/government/reports/${reportId}`);
+  if (existingReport.tracking_code) {
+    revalidatePath(`/track/${existingReport.tracking_code}`);
+  }
+
+  return {
+    success: true,
+    message: `Report ${existingReport.tracking_code} deleted permanently.`,
+  };
 }
